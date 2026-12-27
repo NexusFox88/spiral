@@ -4,6 +4,7 @@
 //! run's folder, so a run that was cut off goes on where it was.
 //!
 //!   - [`hands`]: the work of each block.
+//!   - [`watch`]: starts the lines that start by themselves.
 //!   - `code`: pull requests, checks, merges and releases at GitHub and GitLab.
 //!   - `tree`: the run's own worktree.
 //!
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map};
 use spiral_core::automation::sha256_hex;
@@ -31,6 +32,7 @@ use crate::connect::{now, project_of};
 mod code;
 pub mod hands;
 mod tree;
+pub mod watch;
 
 /// How deep lines may run lines.
 const DEEPEST: u32 = 5;
@@ -39,6 +41,9 @@ const LOOK: u64 = 30;
 const AGAIN: u64 = 5;
 /// A person or another program may write to the run at any time.
 const TICK: Duration = Duration::from_millis(1500);
+/// A step that was blocked works again when a new try lasts this long; until
+/// then it may just be looking.
+const LOOKS: Duration = Duration::from_secs(3);
 
 /// Why work did not end well.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +180,21 @@ impl Runner {
         Ok((about.id, fresh))
     }
 
+    /// Write to the trace with which connector and scope a run's work was
+    /// found.
+    fn found(&self, id: &str, connector: &str, scope: &str) {
+        let (Ok(about), Ok(yaml)) = (self.runs.about(id), self.runs.yaml(id)) else {
+            return;
+        };
+        let mut attrs = attrs(&about, &yaml);
+        attrs.insert("connector".into(), json!(connector));
+        attrs.insert("scope".into(), json!(scope));
+        attrs.insert("action".into(), json!("find the issue"));
+        let span = span_id("line-action", &format!("{id} {connector} {scope} found"));
+        let kind = "line.action".to_string();
+        self.span(&about, about.started, span, Stage::Intake, kind, attrs);
+    }
+
     /// Run it until it ends or `stop` says so. `None` when it was stopped.
     pub fn drive(
         &self,
@@ -195,7 +215,7 @@ impl Runner {
             // waits for them.
             let _last = Last(&over);
             let (tell, heard) = channel();
-            let mut on: BTreeMap<Key, Arc<AtomicBool>> = BTreeMap::new();
+            let mut on: BTreeMap<Key, (Arc<AtomicBool>, Instant)> = BTreeMap::new();
             let mut later: BTreeMap<Key, u64> = BTreeMap::new();
             let mut blocked = Blocked::new();
             self.runs.set_blocked(id, &blocked).map_err(words)?;
@@ -208,7 +228,7 @@ impl Runner {
                 if let Some(ended) = &run.ended {
                     return Ok(Some(ended.clone()));
                 }
-                for (key, gone) in &on {
+                for (key, (gone, _)) in &on {
                     if !stands(&run, key) {
                         gone.store(true, Ordering::Relaxed);
                     }
@@ -218,6 +238,11 @@ impl Runner {
                 let before = blocked.len();
                 let names: BTreeSet<String> = wanted.iter().map(|key| name(&line, key)).collect();
                 blocked.retain(|name, _| names.contains(name));
+                for (key, (_, since)) in &on {
+                    if matches!(key, Key::Part(..)) && since.elapsed() >= LOOKS {
+                        blocked.remove(&name(&line, key));
+                    }
+                }
                 if blocked.len() != before {
                     self.runs.set_blocked(id, &blocked).map_err(words)?;
                 }
@@ -232,7 +257,7 @@ impl Runner {
                         continue;
                     }
                     let gone = Arc::new(AtomicBool::new(false));
-                    on.insert(key.clone(), gone.clone());
+                    on.insert(key.clone(), (gone.clone(), Instant::now()));
                     let worker = Worker {
                         runner: self,
                         about: &about,
