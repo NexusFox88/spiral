@@ -129,6 +129,7 @@ pub mod quality;
 pub mod quota;
 pub mod quota_hold;
 pub mod reconcile;
+pub mod recover;
 pub mod redact;
 pub mod redact_patterns;
 pub mod refresh;
