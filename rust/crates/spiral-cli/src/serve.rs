@@ -54,6 +54,7 @@ use spiral_core::operations::{
 use spiral_core::owners::{Account as OwnerAccount, AccountDirectory as OwnerAccountDirectory};
 use spiral_core::pipeline::{live_loops, PipelineDefinition};
 use spiral_core::retry::Rejection;
+use spiral_core::run_control::ControlAction;
 use spiral_core::run_events::{
     Acquired, DrainOutcome, RunEventHub, RunEventPipeline, RunStreamWriter, Transport,
     EVENT_HEALTH_TICKS, EVENT_WATCH_POLL_MS, KIND_HEALTH, KIND_RESYNC, KIND_SPAN, KIND_STATE,
@@ -95,7 +96,7 @@ use std::io::{Read, Seek, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::Duration;
 
 pub const DEFAULT_PORT: i64 = 8321;
@@ -3052,6 +3053,7 @@ pub fn workitems_payload(home: &str) -> Value {
         rows.push((view.last_ts.as_deref().and_then(ts_key), label, row));
     }
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    add_run_controls(&mut rows, &spans_by_item, &home, &reader);
     let mut items: Vec<Value> = rows.into_iter().map(|(_, _, view)| view).collect();
     mark_held_children(&mut items);
     serde_json::json!({
@@ -6676,6 +6678,17 @@ fn cancel_item(path: &str) -> Option<String> {
     item_write_segment(path, "/cancel")
 }
 
+/// The work item a stop POST path names (`/api/runs/{item}/stop` and
+/// its item and `/api/v1/` spellings).
+fn stop_item(path: &str) -> Option<String> {
+    item_write_segment(path, "/stop")
+}
+
+/// The work item a continue POST path names.
+fn continue_item(path: &str) -> Option<String> {
+    item_write_segment(path, "/continue")
+}
+
 /// The `{item}` segment of an item-scoped write route: the text between
 /// one of the write prefixes (`/api/items/` and `/api/runs/`, each also
 /// under `/api/v1/`) and the verb suffix, percent-decoded.
@@ -7901,6 +7914,324 @@ fn api_agent_archive(
 /// and the archive/restore use, so the seven write actions never
 /// collide.
 pub const LIFECYCLE_GUARD_WINDOW_S: f64 = 300.0;
+
+/// Every run's `run_finished` off the fleet files, read once per change:
+/// a day's file is append-only, so an unchanged length is unchanged.
+#[derive(Default)]
+struct FleetFinishes {
+    days: BTreeMap<PathBuf, (u64, Vec<Span>)>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+impl FleetFinishes {
+    fn by_run(&mut self, home: &Path, reader: &TraceStoreReader) -> HashMap<u64, Vec<Span>> {
+        let mut by_run: HashMap<u64, Vec<Span>> = HashMap::new();
+        for date in reader.fleet_dates() {
+            let path = home
+                .join("traces")
+                .join("_fleet")
+                .join(format!("{date}.jsonl"));
+            let length = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+            let day = self.days.entry(path).or_default();
+            if day.0 != length {
+                let mut spans = reader.read_fleet(&date).spans;
+                spans.retain(|span| span.kind == "run_finished");
+                *day = (length, spans);
+                #[cfg(test)]
+                {
+                    self.reads += 1;
+                }
+            }
+            for span in &day.1 {
+                if let Some(run) = span.run {
+                    by_run.entry(run).or_default().push(span.clone());
+                }
+            }
+        }
+        by_run
+    }
+}
+
+/// One row's control state, kept while its trail and finish are unchanged.
+struct ControlEntry {
+    signature: (usize, String, usize),
+    value: Value,
+}
+
+#[derive(Default)]
+struct ControlCache {
+    fleet: FleetFinishes,
+    rows: BTreeMap<(PathBuf, ItemRef), ControlEntry>,
+}
+
+static CONTROL_CACHE: LazyLock<Mutex<ControlCache>> = LazyLock::new(Mutex::default);
+
+/// The stop, resume and continue buttons' state (issue #4678), on every
+/// row with a run. Outside the row cache: a run's finish is recorded on
+/// the fleet file, which the cache's signature does not cover.
+fn add_run_controls(
+    rows: &mut [(Option<TsKey>, String, Value)],
+    spans_by_item: &BTreeMap<ItemRef, Vec<Span>>,
+    home: &Path,
+    reader: &TraceStoreReader,
+) {
+    let latest_run = |spans: &[Span]| {
+        spans
+            .iter()
+            .rev()
+            .find(|span| span.kind == "run_started")
+            .and_then(|span| span.run)
+    };
+    if !spans_by_item
+        .values()
+        .any(|spans| latest_run(spans).is_some())
+    {
+        return;
+    }
+    let mut cache = CONTROL_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let finishes = cache.fleet.by_run(home, reader);
+    if cache.rows.len() > WORKITEMS_CACHE_CAP {
+        cache.rows.clear();
+    }
+    for (_, label, row) in rows {
+        let Ok(item) = ItemRef::parse(label) else {
+            continue;
+        };
+        let Some(spans) = spans_by_item.get(&item) else {
+            continue;
+        };
+        let Some(run) = latest_run(spans) else {
+            continue;
+        };
+        let finished = finishes.get(&run).map_or(&[][..], Vec::as_slice);
+        let signature = (
+            spans.len(),
+            spans.last().map(|span| span.id.clone()).unwrap_or_default(),
+            finished.len(),
+        );
+        let entry = cache
+            .rows
+            .entry((home.to_path_buf(), item.clone()))
+            .or_insert_with(|| ControlEntry {
+                signature: (0, String::new(), 0),
+                value: Value::Null,
+            });
+        if entry.signature != signature {
+            let spans = spiral_exec::run_control::with_finish(spans.clone(), &item, finished);
+            entry.value = serde_json::to_value(spiral_core::run_control::control_status(&spans))
+                .unwrap_or(Value::Null);
+            entry.signature = signature;
+        }
+        if let Some(object) = row.as_object_mut() {
+            object.insert("control".into(), entry.value.clone());
+        }
+    }
+}
+
+/// The store this server reads and writes.
+fn control_store(options: &Options) -> std::io::Result<TraceStore> {
+    let home = if options.home.is_empty() {
+        spiral_home()
+    } else {
+        PathBuf::from(&options.home)
+    };
+    TraceStore::open(&home)
+}
+
+/// Is this `/resume` about an interrupted run (issue #4678) rather than
+/// a paused item (issue #339)?
+fn resumes_interrupted_run(options: &Options, item_text: &str, request: &Request) -> bool {
+    let (Ok(item), Ok(store)) = (ItemRef::parse(item_text), control_store(options)) else {
+        return false;
+    };
+    let spans = spiral_exec::run_control::trail(&store, &item, &store.fleet_spans());
+    let held = matches!(
+        state::fold(&spans).state,
+        Some(state::ItemState::Stopped | state::ItemState::Resuming | state::ItemState::Continued)
+    );
+    // A pause on a run since stopped is cleared by the release itself.
+    if !held
+        && spiral_core::run_control::latest_command(&spans)
+            == Some(spiral_core::run_control::RunCommand::Pause)
+    {
+        return false;
+    }
+    let replayed = serde_json::from_slice::<Value>(&request.body)
+        .ok()
+        .and_then(|body| {
+            let key = body.get("idempotency_key")?.as_str()?.trim().to_string();
+            spiral_core::run_control::replay(&spans, &key).map(|_| ())
+        })
+        .is_some();
+    replayed
+        || matches!(
+            state::fold(&spans).state,
+            Some(state::ItemState::Stopped)
+                | Some(state::ItemState::Resuming)
+                | Some(state::ItemState::Continued)
+                | Some(state::ItemState::Interrupted)
+        )
+}
+
+/// Stop, resume and continue (issue #4678): `POST /api/runs/{item}/
+/// {stop,resume,continue}`. An accepted request appends one span and
+/// nothing more: the builder runner acts on it and acknowledges it, so
+/// the answer never claims a run has stopped or restarted. A repeated
+/// `idempotency_key` answers what the first request did.
+fn api_interrupted_control(
+    options: &Options,
+    row_locks: &RowLocks,
+    item_text: &str,
+    action: ControlAction,
+    request: &Request,
+) -> Vec<u8> {
+    use spiral_core::run_control as control;
+    let json = |code: u16, value: Value| {
+        send(
+            code,
+            value.to_string().as_bytes(),
+            "application/json; charset=utf-8",
+        )
+    };
+    let verb = action.as_str();
+    if request.too_large {
+        return json(
+            413,
+            serde_json::json!({"error": "body_too_large",
+                "message": format!("the request body is over the {verb} endpoint's size cap")}),
+        );
+    }
+    let fields = if request.body.is_empty() {
+        Default::default()
+    } else {
+        match serde_json::from_slice::<Value>(&request.body) {
+            Ok(Value::Object(map)) => match contract_gate(&format!("/api/runs/{verb}"), map) {
+                Ok(classified) => classified.fields,
+                Err(refusal) => {
+                    return json(
+                        refusal.code,
+                        serde_json::json!({"error": refusal.error, "message": refusal.message}),
+                    )
+                }
+            },
+            _ => {
+                return json(
+                    400,
+                    serde_json::json!({"error": "bad_body",
+                        "message": format!("the {verb} body must be empty or one JSON object")}),
+                )
+            }
+        }
+    };
+    let field = |key: &str, cap: usize| {
+        fields
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|text| text.trim().chars().take(cap).collect::<String>())
+            .unwrap_or_default()
+    };
+    let item = match ItemRef::parse(item_text) {
+        Ok(item) => item,
+        Err(e) => {
+            return classified_error_response(&spiral_core::api_error::from_parse_error(
+                item_text, &e,
+            ))
+        }
+    };
+    let store = match control_store(options) {
+        Ok(store) => store,
+        Err(e) => {
+            return json(
+                500,
+                serde_json::json!({"error": "trace_store", "message": format!("{e}")}),
+            )
+        }
+    };
+    let key = item.to_string();
+    // One read, decide and append at a time per item: two requests
+    // never both pass the same check.
+    let row = row_locks.lock(&key);
+    let _held = row.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut spans = spiral_exec::run_control::trail(&store, &item, &store.fleet_spans());
+    let answer = |spans: &[spiral_core::span::Span], span: &str, attempt: u64, run, replayed| {
+        json(
+            200,
+            serde_json::json!({"ok": true, "item": key, "action": verb, "span": span,
+                "attempt": attempt, "run": run, "replayed": replayed,
+                "state": state::fold(spans).state.map(|state| state.as_name()),
+                "control": control::control_status(spans)}),
+        )
+    };
+    let idempotency = field("idempotency_key", 200);
+    if !idempotency.is_empty() {
+        if let Some(first) = control::replay(&spans, &idempotency) {
+            if first.kind != action.kind() {
+                return json(
+                    409,
+                    serde_json::json!({"error": "idempotency_key_reused",
+                        "message": "this idempotency_key was used for another action"}),
+                );
+            }
+            let attempt = control::attempt_of(first).unwrap_or(0);
+            return answer(&spans, &first.id, attempt, first.run, true);
+        }
+    }
+    let target = match control::check(&spans, action) {
+        Ok(target) => target,
+        Err((error, message)) => {
+            return json(
+                409,
+                serde_json::json!({"error": error, "message": message,
+                    "state": state::fold(&spans).state.map(|state| state.as_name())}),
+            )
+        }
+    };
+    let ts = spiral_core::archive::ts_after(&spans, system_now_f64());
+    let span = control::record(
+        &item,
+        ts,
+        action.kind(),
+        target.run,
+        target.attempt,
+        &[
+            (control::IDEMPOTENCY_ATTR, &idempotency),
+            (control::ACTOR_ATTR, &field("actor", 200)),
+            (control::REASON_ATTR, &field("reason", 500)),
+            (control::FOLLOW_UP_ATTR, &field("follow_up", 2_000)),
+        ],
+    );
+    if let Err(e) = store.append(&span) {
+        return json(
+            500,
+            serde_json::json!({"error": "trace_store", "message": format!("{e}")}),
+        );
+    }
+    let id = span.id.clone();
+    spans.push(span);
+    // Releasing a paused and then stopped run takes one request.
+    if action != ControlAction::Stop
+        && control::latest_command(&spans) == Some(control::RunCommand::Pause)
+    {
+        let resumed = control::control_span(
+            &item,
+            spiral_core::archive::ts_after(&spans, system_now_f64()),
+            control::RunCommand::Resume,
+            Some(target.run),
+            None,
+            None,
+            None,
+        );
+        if let Err(e) = store.append(&resumed) {
+            eprintln!("spiral serve: trace store append failed: {e}");
+        } else {
+            spans.push(resumed);
+        }
+    }
+    answer(&spans, &id, target.attempt, Some(target.run), false)
+}
 
 /// The run-lifecycle endpoint of issue #339: `POST /api/runs/{item}/
 /// pause|resume|cancel` (and the `/api/items/{item}/…` spellings) steer
@@ -12999,6 +13330,15 @@ pub fn route_permission(method: &str, path: &str, query: &str) -> Option<RoutePe
                         field_scope: false,
                     });
                 }
+                if let Some(item) = stop_item(path).or_else(|| continue_item(path)) {
+                    return Some(RoutePermission {
+                        action: "write",
+                        resource: "runs",
+                        item: Some(item),
+                        stream: false,
+                        field_scope: false,
+                    });
+                }
                 if let Some(item) = cancel_item(path) {
                     return Some(RoutePermission {
                         action: "write",
@@ -14570,6 +14910,16 @@ fn handle_conn(
                 spiral_core::run_control::RunCommand::Pause,
                 &request,
             )
+        } else if let Some(item) = stop_item(&path) {
+            api_interrupted_control(options, row_locks, &item, ControlAction::Stop, &request)
+        } else if let Some(item) = continue_item(&path) {
+            api_interrupted_control(options, row_locks, &item, ControlAction::Continue, &request)
+        } else if let Some(item) =
+            resume_item(&path).filter(|item| resumes_interrupted_run(options, item, &request))
+        {
+            // The same path un-pauses a paused item (issue #339) and
+            // resumes an interrupted run (issue #4678).
+            api_interrupted_control(options, row_locks, &item, ControlAction::Resume, &request)
         } else if let Some(item) = resume_item(&path) {
             api_run_control(
                 options,
@@ -15190,5 +15540,48 @@ mod run_stream_tests {
             pipeline.publish(KIND_HEALTH, serde_json::json!({ "tick": 2 }), false),
             spiral_core::run_events::PublishOutcome::Buffered
         );
+    }
+}
+
+#[cfg(test)]
+mod fleet_finish_tests {
+    use super::*;
+
+    /// The work-items controls read a fleet day again only once it grew.
+    #[test]
+    fn an_unchanged_fleet_day_is_not_read_again() -> std::io::Result<()> {
+        use std::io::Write as _;
+        let home = std::env::temp_dir().join(format!("spiral-fleet-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let day = home.join("traces").join("_fleet");
+        std::fs::create_dir_all(&day)?;
+        let finish = |run: u64| {
+            let span = Span::new(
+                spiral_core::span::span_id("spiral", &format!("finish-{run}")),
+                "2026-01-01T00:00:01+00:00".to_string(),
+                None,
+                Some(run),
+                spiral_core::span::Stage::Run,
+                "run_finished",
+                "spiral",
+                "test",
+                Default::default(),
+            );
+            format!("{}\n", spiral_core::span::to_line(&span))
+        };
+        let path = day.join("2026-01-01.jsonl");
+        std::fs::write(&path, finish(1))?;
+        let reader = TraceStoreReader::open(&home);
+        let mut cache = FleetFinishes::default();
+        assert!(cache.by_run(&home, &reader).contains_key(&1));
+        assert!(cache.by_run(&home, &reader).contains_key(&1));
+        assert_eq!(cache.reads, 1);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(finish(2).as_bytes())?;
+        assert!(cache.by_run(&home, &reader).contains_key(&2));
+        assert_eq!(cache.reads, 2);
+        std::fs::remove_dir_all(&home)
     }
 }
