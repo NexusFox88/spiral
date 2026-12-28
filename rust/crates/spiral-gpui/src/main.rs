@@ -278,9 +278,9 @@ struct Shell {
     /// The logo's menu is open.
     logo_menu: bool,
     /// The sessions of the projects the window is not in.
-    away: std::collections::HashMap<String, Away>,
+    away: BTreeMap<String, Away>,
     /// The factory lines opened so far, by project; what is not saved stays.
-    factories: std::collections::HashMap<String, Factory>,
+    factories: BTreeMap<String, Factory>,
     /// Where Spiral keeps its own, and the person's templates there.
     home: std::path::PathBuf,
     templates: Vec<(String, String)>,
@@ -288,6 +288,8 @@ struct Shell {
     _factory_task: Option<Task<()>>,
     /// The projects whose folders were last looked for.
     known: Vec<String>,
+    /// Every work item read; the window shows those of the added projects.
+    every_item: Vec<spiral_core::state::ItemView>,
     blocks: TerminalBlocks,
     /// The Terminal's command under way.
     command: Option<Reply>,
@@ -348,6 +350,8 @@ struct Shell {
     pending: std::collections::BTreeSet<ItemRef>,
     /// The armed stop: (run, issue issue, click instant unix seconds).
     stop_armed: Option<(u64, u64, u64)>,
+    /// A project whose Remove was chosen once, and when.
+    remove_armed: Option<(String, u64)>,
     /// The newest outcome of a desk action, said beside the Inspector
     /// (issue #3949): `(ok, text, the unix seconds it stops after)` - it
     /// goes away in its own row once its time has passed.
@@ -459,6 +463,8 @@ impl Shell {
                         this.last_ingest = last;
                         this.state.items = views;
                         let known = projects::known(&this.state);
+                        this.every_item = std::mem::take(&mut this.state.items);
+                        this.show_items();
                         if this.known != known {
                             this.known = known;
                             this.follow_folders(cx);
@@ -491,36 +497,33 @@ impl Shell {
     /// is in, now and every so often from here on.
     fn follow_folders(&mut self, cx: &mut Context<Self>) {
         self._tree_task = Some(cx.spawn(async move |this, cx| loop {
-            let Ok((dir, known)) = this.update(cx, |this, _| (this.work_dir(), this.known.clone()))
-            else {
+            let Ok((dir, known, home)) = this.update(cx, |this, _| {
+                (this.work_dir(), this.known.clone(), this.home.clone())
+            }) else {
                 return;
             };
             let (tree, folders) = cx
                 .background_executor()
                 .spawn(async move {
-                    let folders = desk::daemon_dir()
-                        .and_then(|daemon| Some(folders::read(daemon.parent()?, &known)));
+                    let folders = folders::added(&home).map(|added| folders::read(&added, &known));
                     (dir.and_then(|dir| working_tree(&dir)), folders)
                 })
                 .await;
             let updated = this.update(cx, |this, cx| {
-                let folders = folders.unwrap_or_default();
-                let desk = &mut this.state.desk;
-                let changed = this.tree != tree || desk.folders != folders.found;
-                if let Some((old, new)) = projects::take_folders(desk, folders.found, folders.home)
-                {
-                    if let Some(kept) = this.factories.remove(&old) {
-                        this.factories.entry(new.clone()).or_insert(kept);
+                let folders = match folders {
+                    Ok(folders) => folders,
+                    Err(why) => {
+                        this.toast =
+                            Some((why, "Put the list of projects right; it is left as it is."));
+                        return cx.notify();
                     }
-                    for parked in this.parked.iter_mut().filter(|one| one.project == old) {
-                        parked.project = new.clone();
-                    }
-                    if let Some(kept) = this.away.remove(&old) {
-                        this.away.entry(new).or_insert(kept);
-                    }
-                }
+                };
+                let changed = this.tree != tree || this.state.desk.folders != folders.found;
+                this.take(folders);
+                this.refresh_blocks(cx);
                 this.tree = tree;
                 if changed {
+                    this.show_items();
                     cx.notify();
                 }
             });
@@ -531,11 +534,150 @@ impl Shell {
         }));
     }
 
+    /// Take in the folders just read, and move what is kept under a key that
+    /// changed.
+    fn take(&mut self, folders: folders::Folders) {
+        let nowhere = self.state.desk.place.is_none();
+        let renamed = projects::take_folders(&mut self.state.desk, folders.found, folders.home);
+        projects::rekey(&mut self.factories, &renamed);
+        projects::rekey(&mut self.away, &renamed);
+        for parked in &mut self.parked {
+            if let Some((_, new)) = renamed.iter().find(|(old, _)| *old == parked.project) {
+                parked.project = new.clone();
+            }
+        }
+        // A Terminal used before there was a project ran elsewhere; it does
+        // not become the project's. One still running keeps the window out
+        // of any project until it ends.
+        if nowhere && self.state.desk.place.is_some() {
+            if self.blocks.running() {
+                self.state.desk.place = None;
+            } else {
+                self.blocks = Default::default();
+                self.folder_tree = None;
+            }
+        }
+    }
+
+    fn added(&self, item: &spiral_core::span::ItemRef) -> bool {
+        let repo = format!("{}/{}", item.owner, item.repo);
+        self.state
+            .desk
+            .folders
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case(&repo))
+    }
+
+    /// Show the work items of the added projects.
+    fn show_items(&mut self) {
+        self.state.items = projects::only_added(&self.every_item, &self.state.desk.folders);
+        // Nothing acts on a work item of a project that is gone. Before the
+        // folders are read, nobody knows what is.
+        let gone = self.state.desk.folders_read
+            && self
+                .state
+                .selected
+                .as_ref()
+                .is_some_and(|item| !self.added(item));
+        if gone {
+            self.state.selected = None;
+        }
+    }
+
+    /// Take a project off the list. Nothing on disk is deleted.
+    fn remove_project(&mut self, key: &str, cx: &mut Context<Self>) {
+        let own = self.own_sessions();
+        if own.iter().any(|one| one.project == key && one.busy) {
+            self.refuse(key, NoStart::Busy);
+            return;
+        }
+        let Some(folder) = self.state.desk.folders.get(key) else {
+            return;
+        };
+        // Its conversations and Terminal live only in the window: a second
+        // click says to lose them.
+        let now = self.now_secs();
+        let armed = matches!(&self.remove_armed, Some((armed, at))
+            if armed == key && now.saturating_sub(*at) <= STOP_CONFIRM_SECONDS);
+        if !armed && own.iter().any(|one| one.project == key) {
+            self.remove_armed = Some((key.to_string(), now));
+            self.toast = Some((
+                format!("{key} has open sessions"),
+                "Choose Remove again to discard them.",
+            ));
+            return cx.notify();
+        }
+        self.remove_armed = None;
+        let folder = std::path::PathBuf::from(&folder.path);
+        if let Err(why) = folders::remove(&self.home, &folder) {
+            self.toast = Some((why, "The project was not removed."));
+            return;
+        }
+        self.away.remove(key);
+        self.parked.retain(|one| one.project != key);
+        let desk = &mut self.state.desk;
+        desk.folders.remove(key);
+        desk.open_projects.remove(key);
+        if desk.home.as_deref() == Some(key) {
+            desk.home = None;
+        }
+        let next = desk.folders.keys().next().cloned();
+        if desk.place.as_deref() == Some(key) {
+            desk.place = None;
+            self.talks += 1;
+            let fresh = Away {
+                talk_id: self.talks,
+                ..Away::default()
+            };
+            (self.talk, self.talk_id) = (fresh.talk, fresh.talk_id);
+            (self.blocks, self.folder_tree) = (fresh.blocks, None);
+            (self.prompt, self.command_line) = (String::new(), String::new());
+            self.history.clear();
+            self.history_at = None;
+            self.edits.remove(&Field::Prompt);
+            self.edits.remove(&Field::Command);
+            self.tree = None;
+            self._folder_task = None;
+            // Into another project the way a click goes, so that what was
+            // left there comes back.
+            if let Some(next) = next {
+                self.enter(&next, false, cx);
+            }
+        }
+        self.show_items();
+        self.follow_folders(cx);
+        cx.notify();
+    }
+
+    /// Pick a folder and keep it as a project.
+    fn add_project(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Add project".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = chosen.await.ok().and_then(Result::ok).flatten();
+            let Some(folder) = chosen.and_then(|all| all.into_iter().next()) else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match folders::add(&this.home, &folder, &this.known) {
+                    // Read again at once.
+                    Ok(()) => this.follow_folders(cx),
+                    Err(why) => this.toast = Some((why, "The project was not added.")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The folder new sessions work in. `None` when the project the window is
     /// in has none any more.
     fn work_dir(&self) -> Option<std::path::PathBuf> {
-        let work = || Some(desk::daemon_dir()?.parent()?.to_string_lossy().into_owned());
-        projects::work_folder(&self.state.desk, work()).map(Into::into)
+        projects::work_folder(&self.state.desk, None).map(Into::into)
     }
 
     /// Say why no session can start in a project.
@@ -548,7 +690,7 @@ impl Shell {
             ),
             NoStart::NoFolder => (
                 format!("No folder for {name} on this Mac"),
-                "Clone it into the folder that holds the issue agent.",
+                "Add its folder with + in the sidebar.",
             ),
             NoStart::Busy => (
                 "A session is still at work".into(),
@@ -569,6 +711,10 @@ impl Shell {
         } else {
             projects::may_enter(desk, key)
         };
+        // A command run before there was any project has no place to be
+        // kept in; it ends before the window goes into one.
+        let loose = desk.place.is_none() && self.blocks.running();
+        let may = if loose { Err(NoStart::Busy) } else { may };
         if let Err(why) = may {
             self.refuse(key, why);
             return false;
@@ -776,12 +922,13 @@ impl Shell {
             left_panel: true,
             overlay: None,
             logo_menu: false,
-            away: std::collections::HashMap::new(),
-            factories: std::collections::HashMap::new(),
+            away: BTreeMap::new(),
+            factories: BTreeMap::new(),
             _factory_task: None,
             home: spiral_home(),
             templates: Vec::new(),
             known: Vec::new(),
+            every_item: Vec::new(),
             blocks: TerminalBlocks::default(),
             command: None,
             command_line: String::new(),
@@ -816,6 +963,7 @@ impl Shell {
             facts: DeskFacts::default(),
             pending: std::collections::BTreeSet::new(),
             stop_armed: None,
+            remove_armed: None,
             notice: None,
             desk_gh: None,
             desk_dir: None,
@@ -933,6 +1081,8 @@ impl Shell {
             ShellAction::Copy(words) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(words.to_string()))
             }
+            ShellAction::AddProject => self.add_project(cx),
+            ShellAction::RemoveProject(key) => self.remove_project(&key, cx),
             ShellAction::NotBuilt(what) => {
                 self.toast = Some(not_built(&what));
             }
@@ -1844,7 +1994,7 @@ impl Shell {
         let Some(dir) = self.work_dir() else {
             self.say(
                 "No folder to work in",
-                "The project has no folder on this Mac, or Spiral found no issue agent.",
+                "Add a project with + in the sidebar.",
                 cx,
             );
             return;
@@ -2142,6 +2292,22 @@ impl Shell {
     /// item share the desk actions.
     fn palette_pick(&mut self, action: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
+            PaletteAction::RemoveProject => {
+                self.close_palette();
+                match self.state.desk.place.clone() {
+                    Some(place) => self.remove_project(&place, cx),
+                    None => {
+                        self.toast = Some((
+                            "No project to remove".into(),
+                            "Add one with + in the sidebar.",
+                        ))
+                    }
+                }
+            }
+            PaletteAction::AddProject => {
+                self.close_palette();
+                self.add_project(cx);
+            }
             PaletteAction::Fleet => {
                 self.show(Screen::Fleet, window, cx);
                 self.reveal(Panel::Projects, window);
@@ -2946,11 +3112,11 @@ impl Shell {
     }
 
     fn queue_any(&self) -> bool {
-        !self.facts.queue.is_empty()
+        self.facts.queue.iter().any(|item| self.added(item))
     }
 
     fn live_any(&self) -> bool {
-        !self.facts.live.is_empty()
+        self.facts.live.iter().any(|run| self.added(&run.item))
     }
 }
 
@@ -4128,6 +4294,7 @@ mod tests {
                 path: dir.to_string_lossy().into_owned(),
                 branch: None,
                 skills: 0,
+                missing: false,
             };
             shell.state.desk.folders.insert("o/a".into(), folder);
         });
@@ -5421,6 +5588,89 @@ mod tests {
             }
             assert_eq!(shell.history.len(), super::HISTORY_LINES);
             assert_eq!(shell.history.last().map(String::as_str), Some("echo 104"));
+        });
+    }
+
+    /// Removing the current project gives back what was left in the next
+    /// one, asks first when there is something to lose, and leaves no work
+    /// item of it selected.
+    #[gpui::test]
+    fn removing_a_project_keeps_the_others_as_they_were(cx: &mut TestAppContext) {
+        use super::{folders, ShellAction};
+        use spiral_core::span::ItemRef;
+        cx.update(gpui_component::init);
+        let dir = std::env::temp_dir().join(format!("spiral-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for name in ["a", "b"] {
+            assert!(std::fs::create_dir_all(dir.join(name)).is_ok());
+            assert_eq!(
+                folders::add(&dir.join("home"), &dir.join(name), &[]),
+                Ok(())
+            );
+        }
+        let (shell, cx) = cx.add_window_view(|_, cx| Shell::idle(cx));
+        shell.update_in(cx, |shell, window, cx| {
+            shell.home = dir.join("home");
+            let list = folders::added(&shell.home).unwrap_or_default();
+            shell.state.desk.folders = folders::read(&list, &[]).found;
+            shell.state.desk.folders_read = true;
+            shell.state.desk.place = Some("b".into());
+            shell.command_line = "left in b".into();
+            assert!(shell.enter("a", false, cx));
+            shell.command_line = "typed in a".into();
+            let turn = shell.blocks.start("ls", None, 1);
+            assert!(turn.is_some());
+            shell.blocks.end(turn.unwrap_or_default(), Ok(()), 2);
+            shell.state.selected = Some(ItemRef {
+                owner: "o".into(),
+                repo: "a".into(),
+                issue: 1,
+            });
+            shell.act(ShellAction::RemoveProject("a".into()), window, cx);
+            assert!(shell.state.desk.folders.contains_key("a"), "asked first");
+            shell.act(ShellAction::RemoveProject("a".into()), window, cx);
+            assert!(!shell.state.desk.folders.contains_key("a"));
+            assert_eq!(shell.state.desk.place.as_deref(), Some("b"));
+            assert_eq!(shell.command_line, "left in b");
+            assert!(shell.blocks.is_empty(), "a's Terminal is not b's");
+            assert_eq!(shell.state.selected, None);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn a_running_command_keeps_the_window_out_of_the_first_project(cx: &mut TestAppContext) {
+        use super::folders::Folders;
+        use spiral_core::projects::ProjectFolder;
+        use spiral_core::span::ItemRef;
+        cx.update(gpui_component::init);
+        let (shell, cx) = cx.add_window_view(|_, cx| Shell::idle(cx));
+        shell.update(cx, |shell, cx| {
+            let item = ItemRef {
+                owner: "o".into(),
+                repo: "a".into(),
+                issue: 1,
+            };
+            shell.state.selected = Some(item.clone());
+            shell.show_items();
+            assert_eq!(shell.state.selected, Some(item), "not read yet");
+            let folder = ProjectFolder {
+                path: "/a".into(),
+                ..Default::default()
+            };
+            let found = Folders {
+                found: [("o/a".to_string(), folder)].into(),
+                home: Some("o/a".into()),
+            };
+            let turn = shell.blocks.start("sleep 9", None, 1).unwrap_or_default();
+            shell.take(found.clone());
+            assert_eq!(shell.state.desk.place, None);
+            assert!(!shell.enter("o/a", true, cx), "it would be lost");
+            assert!(shell.blocks.running());
+            shell.blocks.end(turn, Ok(()), 2);
+            shell.take(found);
+            assert_eq!(shell.state.desk.place.as_deref(), Some("o/a"));
+            assert!(shell.blocks.is_empty(), "what ran elsewhere is gone");
         });
     }
 
