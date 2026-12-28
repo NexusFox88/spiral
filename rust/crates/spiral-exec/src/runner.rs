@@ -1139,27 +1139,31 @@ pub fn fast_path_ack_comment(intent: spiral_core::intent::TaskIntent, marker: &s
 
 // ------------------------------------------------------------ the loop
 
-/// The checkout's current branch (issue #224): `git -C <dir> rev-parse
-/// --abbrev-ref HEAD`, trimmed. `None` on any failure - a missing
-/// checkout, a git that reads not, a detached oddity that answers
-/// nothing - so the run's start span and the branch watch both degrade
-/// to branchless rather than to noise. Fail-soft, never a run blocker:
-/// the branch is reported context, not the run's requirement.
+/// The checkout's current branch (issue #224): `git -C <dir> symbolic-ref
+/// -q --short HEAD`, trimmed. `None` when HEAD names no branch (detached,
+/// or mid-rebase - issue #4687) and on any failure, so the run's start span
+/// and the branch watch both degrade to branchless rather than to noise.
+/// Fail-soft, never a run blocker: the branch is reported context, not the
+/// run's requirement.
 pub fn checkout_base_branch(repo_dir: &str) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["-C", repo_dir, "rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
+    let output = crate::branch_status::output_within(
+        std::process::Command::new("git").args([
+            "-C",
+            repo_dir,
+            "symbolic-ref",
+            "-q",
+            "--short",
+            "HEAD",
+        ]),
+        std::time::Duration::from_secs(10),
+    )
+    .ok()?;
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8(output.stdout).ok()?;
     let branch = text.trim();
-    if branch.is_empty() {
-        None
-    } else {
-        Some(branch.to_string())
-    }
+    (!branch.is_empty()).then(|| branch.to_string())
 }
 
 /// Run one queued job end to end (issue #41): the run-started span, the
@@ -2042,6 +2046,11 @@ pub fn run_one(
         job.owner.as_deref(),
         base_branch.as_deref(),
     );
+    // The worktree this run works in (issue #4687): a reader asks for it by
+    // name, so a removed one is never answered with an earlier run's.
+    started
+        .attrs
+        .insert("worktree".into(), Value::String(wt.clone()));
     if let Some(text) = material
         .follow_up
         .as_deref()
@@ -2166,7 +2175,16 @@ pub fn run_one(
         spiral_core::run_ownership::EPOCH_ATTR.into(),
         json!(ownership_epoch),
     );
-    append(store, &started);
+    match store.append(&started) {
+        // An earlier process used this run number: the span that would name
+        // the worktree is dropped, so the name goes in one of its own.
+        Ok(AppendStatus::Duplicate) => append(
+            store,
+            &spiral_core::runner::run_worktree_span(item, run, &wt, &ts0, version),
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!("spiral runner: trace store append failed: {e}"),
+    }
     // The resolution's own spans (issue #357) ride behind the start:
     // `run_started` still leads the trail, the `credential_resolved`
     // (and any `credential_divergence_warning`) follow it - and a
