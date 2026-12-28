@@ -630,3 +630,234 @@ fn jobs_handed_over_by_a_reload_never_run_again_after_a_restart() {
         assert_eq!(f.argv().len(), 2, "nothing ran twice, late={late}");
     }
 }
+
+// ------------------------------------- the ownership recheck (issue #4679)
+
+/// Queue items 1 and 2, then `act` once the first run's builder hangs.
+/// Runs until `done`.
+fn during_first_run(
+    f: &Fixture,
+    act: fn(&Fixture),
+    done: &mut dyn FnMut(&Fixture) -> bool,
+) -> JobQueue {
+    f.flag("block");
+    let config = f.config();
+    let queue = JobQueue::new();
+    queue.push(job(1));
+    queue.push(job(2));
+    let other = f.clone();
+    let actor = std::thread::spawn(move || {
+        let asked = Instant::now();
+        while !other.root.join("blocked").exists() {
+            assert!(asked.elapsed() < Duration::from_secs(30), "no run");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        act(&other);
+    });
+    f.serve_until(&queue, &config, Duration::from_secs(60), done);
+    actor.join().expect("the other thread");
+    queue
+}
+
+fn ledger(f: &Fixture) -> PathBuf {
+    f.root.join("home/ownership/items.json")
+}
+
+fn break_ledger(f: &Fixture) {
+    std::fs::remove_file(ledger(f)).expect("ledger");
+    std::fs::create_dir(ledger(f)).expect("a directory where the file was");
+}
+
+fn finished(f: &Fixture, status: &str) -> usize {
+    f.store
+        .fleet_spans()
+        .iter()
+        .filter(|span| {
+            span.kind == "run_finished"
+                && span.attrs.get("status").and_then(|v| v.as_str()) == Some(status)
+        })
+        .count()
+}
+
+fn assert_tree_gone(f: &Fixture) {
+    let live: Vec<String> = f.pids().into_iter().filter(|pid| alive(pid)).collect();
+    assert!(
+        live.is_empty(),
+        "processes outlived the interrupt: {live:?}"
+    );
+}
+
+#[test]
+fn a_takeover_interrupts_the_superseded_run_and_the_queue_runs_on() {
+    let f = Fixture::new("takeover");
+    during_first_run(
+        &f,
+        |f| {
+            spiral_store::run_ownership::OwnershipStore::new(f.store.home())
+                .claim(&item(1), "999", None, None, 1)
+                .expect("takeover");
+        },
+        &mut |f| f.argv().len() >= 2 && finished(f, "success") >= 1,
+    );
+    assert_tree_gone(&f);
+    assert_eq!(start_order(&f.argv()), [1, 2]);
+    assert_eq!(finished(&f, "success"), 1, "only the second item's run");
+    let spans = f.store.read_item(&item(1)).spans;
+    assert!(spans.iter().any(|span| span.kind == "superseded_payload"));
+    assert!(!spans.iter().any(|span| span.kind == "model_retry"));
+}
+
+/// An unreadable ledger interrupts the live run and starts no later one.
+/// The waiting job stays in line and runs once the ledger reads again.
+#[test]
+fn an_unreadable_record_interrupts_and_never_wedges_the_queue() {
+    let f = Fixture::new("noledger");
+    let mut passes = 0;
+    let queue = during_first_run(&f, break_ledger, &mut |f| {
+        passes += u32::from(finished(f, "interrupted") >= 1);
+        passes > 5
+    });
+    assert_tree_gone(&f);
+    assert_eq!(f.argv().len(), 1, "no builder starts on an unread claim");
+    assert_eq!(finished(&f, "success"), 0);
+    assert_eq!(queue.len(), 1, "the waiting job is not spent");
+    assert!(!held_path(&f.store).exists());
+
+    std::fs::remove_dir(ledger(&f)).expect("repaired");
+    f.serve_until(&queue, &f.config(), Duration::from_secs(60), &mut |f| {
+        finished(f, "success") >= 1
+    });
+    assert_eq!(finished(&f, "success"), 1);
+    assert_eq!(start_order(&f.argv()), [1, 2]);
+}
+
+/// Another claim finds the ledger corrupt and resets it: the live run is
+/// interrupted as unreadable, never as taken over.
+#[test]
+fn a_ledger_reset_is_not_reported_as_a_takeover() {
+    let f = Fixture::new("reset");
+    during_first_run(
+        &f,
+        |f| {
+            std::fs::write(ledger(f), "{half").expect("corrupt");
+            spiral_store::run_ownership::OwnershipStore::new(f.store.home())
+                .claim(&item(9), "999", None, None, 1)
+                .expect("claim");
+        },
+        &mut |f| finished(f, "success") >= 1,
+    );
+    assert_eq!(finished(&f, "interrupted"), 1);
+    let spans = f.store.read_item(&item(1)).spans;
+    assert!(!spans.iter().any(|span| span.kind == "superseded_payload"));
+}
+
+/// The ledger lost between the dequeue and the claim: the run is on the
+/// trail as interrupted and no builder starts.
+#[test]
+fn a_claim_that_cannot_persist_is_recorded_as_interrupted() {
+    let f = Fixture::new("noclaim");
+    std::fs::create_dir_all(ledger(&f)).expect("a directory where the file goes");
+    let agent = OpenCodeRunner::from_home(&f.root.join("home"));
+    spiral_exec::runner::run_one(
+        &FakeGitHub::new(),
+        &agent,
+        &f.store,
+        &f.config(),
+        None,
+        None,
+        &job(1),
+        5,
+        None,
+        &mut now,
+    );
+    assert!(f.argv().is_empty());
+    assert_eq!(finished(&f, "interrupted"), 1);
+    let spans = f.store.read_item(&item(1)).spans;
+    assert!(spans.iter().any(|span| span.kind == "run_started"));
+}
+
+#[test]
+fn a_corrupt_ledger_is_set_aside_and_work_runs() {
+    let f = Fixture::new("corrupt");
+    std::fs::create_dir_all(f.root.join("home/ownership")).expect("dir");
+    std::fs::write(ledger(&f), "{half").expect("corrupt");
+    let queue = JobQueue::new();
+    queue.push(job(1));
+    f.serve_until(&queue, &f.config(), Duration::from_secs(60), &mut |f| {
+        finished(f, "success") >= 1
+    });
+    assert_eq!(finished(&f, "success"), 1);
+    assert!(ledger(&f).with_extension("json.unreadable").exists());
+}
+
+/// The leftover of a runner that crashed: its builder is still alive.
+fn leftover(f: &Fixture, number: u64, run: u64) -> std::process::Child {
+    use std::os::unix::process::CommandExt as _;
+    let child = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .expect("sleep");
+    let started = std::process::Command::new("ps")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .args(["-o", "lstart=", "-p", &child.id().to_string()])
+        .output()
+        .expect("ps");
+    let path = spiral_exec::run_recheck::record_path(&f.store, &item(number), run);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+    let record = spiral_exec::run_recheck::ProcessRecord {
+        item: item(number),
+        run,
+        pid: child.id(),
+        started: String::from_utf8_lossy(&started.stdout).trim().to_string(),
+        boot: spiral_exec::run_recheck::boot_id().expect("boot id"),
+        members: Vec::new(),
+    };
+    std::fs::write(path, serde_json::to_vec(&record).expect("json")).expect("record");
+    child
+}
+
+#[test]
+fn the_next_start_ends_a_turn_that_was_left_running() {
+    for unconfirmed in [false, true] {
+        let f = Fixture::new("leftover");
+        f.started(1, 7);
+        f.request(1, ControlAction::Stop).expect("accepted");
+        if unconfirmed {
+            f.answer(1, control::STOP_ACKNOWLEDGED_KIND, 7, "unconfirmed");
+        }
+        drop(f.owner(1, 7));
+        let mut child = leftover(&f, 1, 7);
+        let reaper = std::thread::spawn(move || child.wait().expect("wait"));
+        f.serve_until(
+            &JobQueue::new(),
+            &f.config(),
+            Duration::from_secs(30),
+            &mut |f| f.state(1) == Some(ItemState::Stopped),
+        );
+        assert!(!reaper.join().expect("reaper").success(), "killed");
+        assert_eq!(f.state(1), Some(ItemState::Stopped), "{unconfirmed}");
+    }
+}
+
+#[test]
+fn a_live_owners_recorded_process_is_left_alone() {
+    let f = Fixture::new("liveowner");
+    let _owner = f.owner(1, 7);
+    let mut child = leftover(&f, 1, 7);
+    let mut passes = 0;
+    f.serve_until(
+        &JobQueue::new(),
+        &f.config(),
+        Duration::from_secs(20),
+        &mut |_| {
+            passes += 1;
+            passes > 3
+        },
+    );
+    assert!(child.try_wait().expect("wait").is_none(), "still running");
+    child.kill().expect("kill");
+    child.wait().expect("wait");
+}

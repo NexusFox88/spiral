@@ -24,6 +24,7 @@ use crate::agent::AgentRunner;
 use crate::github::GitHub;
 use crate::quota_hold::{Ending, Holds, ResumeEnd};
 use crate::run_control;
+use crate::run_recheck::{self, Recheck};
 use serde_json::{json, Value};
 use spiral_core::assignment::Assignment;
 use spiral_core::capabilities::{EffortLevel, EffortPolicy, ModelCatalog};
@@ -2359,26 +2360,25 @@ pub fn run_one(
     // The run's own record and every finish below carry the epoch; a
     // superseded run's spans are refused at the store's append.
     let ownership = OwnershipStore::new(store.home());
-    // The claim is a persist; when the ledger cannot be written the
-    // run continues unstamped - the append gate's graceful fallback
-    // admits unstamped spans, and the finish fence's read fails open
-    // the same way (issue #2030: never block the run on a ledger
-    // outage, never fail closed a run the fence cannot read).
-    let (ownership_record, ownership_outcome) = ownership
-        .claim(item, &run.to_string(), Some("runner"), None, now_unix())
-        .unwrap_or_else(|error| {
-            eprintln!("spiral run: ownership claim: {error}");
-            (
-                spiral_core::run_ownership::RunOwnership {
-                    item: item.clone(),
-                    epoch: 0,
-                    run: run.to_string(),
-                    holder: Some("runner".into()),
-                    claimed_at: 0,
-                },
-                ClaimOutcome::Held(0),
-            )
-        });
+    // The claim is a persist; when the ledger cannot be written the run
+    // takes epoch 0, which the recheck before its first attempt reads as
+    // unreadable and interrupts (issue #4679).
+    let (ownership_record, ownership_outcome) = crate::run_recheck::retried(|| {
+        ownership.claim(item, &run.to_string(), Some("runner"), None, now_unix())
+    })
+    .unwrap_or_else(|error| {
+        eprintln!("spiral run: ownership claim: {error}");
+        (
+            spiral_core::run_ownership::RunOwnership {
+                item: item.clone(),
+                epoch: 0,
+                run: run.to_string(),
+                holder: Some("runner".into()),
+                claimed_at: 0,
+            },
+            ClaimOutcome::Held(0),
+        )
+    });
     let ownership_epoch = ownership_record.epoch;
     if let ClaimOutcome::TookOver {
         epoch: after,
@@ -2402,10 +2402,13 @@ pub fn run_one(
             append(store, &span);
         }
     }
-    started.attrs.insert(
-        spiral_core::run_ownership::EPOCH_ATTR.into(),
-        json!(ownership_epoch),
-    );
+    // Epoch 0 is no claim: stamped, the store would refuse the span.
+    if ownership_epoch != 0 {
+        started.attrs.insert(
+            spiral_core::run_ownership::EPOCH_ATTR.into(),
+            json!(ownership_epoch),
+        );
+    }
     match store.append(&started) {
         // An earlier process used this run number: the span that would name
         // the worktree is dropped, so the name goes in one of its own.
@@ -2952,11 +2955,22 @@ pub fn run_one(
     // child runs, and here before each attempt. `Some(confirmed)` once
     // the stop ended the walk.
     let mut operator_stop: Option<bool> = None;
+    // Why the signal fired: an operator, or ownership that the recheck
+    // (issue #4679) found lost or could not read.
+    let halted: Arc<Mutex<Option<Recheck>>> = Arc::default();
     let stop_signal = {
         let store = store.clone();
         let item = item.clone();
+        let halted = Arc::clone(&halted);
         crate::agent::StopSignal::new(move || {
-            spiral_core::run_control::stop_pending(&store.read_item(&item).spans, run)
+            let answer = run_recheck::recheck(&store, &item, run, ownership_epoch);
+            if answer == Recheck::Owned {
+                return false;
+            }
+            if let Ok(mut why) = halted.lock() {
+                *why = Some(answer);
+            }
+            true
         })
     };
     while let Some(model) = next_model(&config.chain, attempts) {
@@ -3191,6 +3205,7 @@ pub fn run_one(
         );
         agent.set_builder_context(crate::agent::BuilderContext {
             stop: Some(stop_signal.clone()),
+            process_record: Some(run_recheck::record_path(store, item, run)),
             resume_session: native_resume
                 .and_then(|block| run_control::field(block, "session"))
                 .map(str::to_string),
@@ -3501,6 +3516,21 @@ pub fn run_one(
         }
     }
 
+    // Ownership lost or unreadable interrupts the run. It is rechecked
+    // once more here, before anything the agent did is taken as a result.
+    let mut lost = halted
+        .lock()
+        .ok()
+        .and_then(|why| *why)
+        .filter(|why| *why != Recheck::StopRequested);
+    if lost.is_none() && operator_stop.is_none() && attempts > 0 {
+        lost = Some(run_recheck::recheck(store, item, run, ownership_epoch))
+            .filter(|why| matches!(why, Recheck::NotOwned | Recheck::Unreadable));
+    }
+    if lost.is_some() {
+        started = None;
+    }
+
     let t_end = now();
     // The quota pause's decision (issue #158): a line's-end-of-walk
     // move - only a chain that ended with nothing started and a live
@@ -3510,7 +3540,7 @@ pub fn run_one(
     // validates the window - a refusal (budget or horizon) is the
     // clean failure the pre-#158 walk always returned, a daemon-log
     // line naming why, never a silent loop.
-    if operator_stop.is_some() {
+    if operator_stop.is_some() || lost.is_some() {
         // A stopped run waits for the operator, never for a quota window.
         quota_signal = None;
         was_killed = true;
@@ -3809,6 +3839,26 @@ pub fn run_one(
     });
 
     match (&started, empty_run, rejection.as_ref()) {
+        _ if lost.is_some() => {
+            let why = if lost == Some(Recheck::NotOwned) {
+                "another run owns this work item now"
+            } else {
+                "its ownership could not be read"
+            };
+            let _ = github.comment(
+                &repo_full,
+                item.issue,
+                &report_comment(
+                    Phase::Warn,
+                    run,
+                    "none",
+                    &format!(
+                        "This run was interrupted: {why}. Its work was not taken as a result."
+                    ),
+                    &config.home.marker,
+                ),
+            );
+        }
         _ if operator_stop.is_some() => {
             let _ = github.comment(
                 &repo_full,
@@ -4481,7 +4531,7 @@ pub fn run_one(
     }
     if budget_refused.is_some() {
         holds.intercept(item, run, "budget_refused", &ts);
-    } else if status != STATUS_CHECKPOINT && operator_stop.is_none() {
+    } else if status != STATUS_CHECKPOINT && operator_stop.is_none() && lost.is_none() {
         // A stop is a pause, not this run's result.
         holds.intercept(item, run, &status, &ts);
     }
@@ -4490,8 +4540,16 @@ pub fn run_one(
     // item reads stopped only when the processes were seen to exit.
     {
         use spiral_core::run_control::{self as control, StopOutcome};
-        let spans = store.read_item(item).spans;
-        if control::stop_pending(&spans, run) {
+        // A trail that stays unreadable cannot hide a stop this walk saw.
+        let (spans, pending) =
+            match run_recheck::retried(|| store.read_item_strict(item).map(|trace| trace.spans)) {
+                Ok(spans) => {
+                    let pending = control::stop_pending(&spans, run);
+                    (spans, pending)
+                }
+                Err(_) => (Vec::new(), operator_stop.is_some() && lost.is_none()),
+            };
+        if pending {
             let outcome = match operator_stop {
                 Some(true) => StopOutcome::Stopped,
                 Some(false) => StopOutcome::Unconfirmed,
@@ -4826,11 +4884,16 @@ fn fenced_run_finished(
     epoch: u64,
     span: &mut spiral_core::span::Span,
 ) -> bool {
+    // A claim that never persisted was not superseded: its finish lands.
+    if epoch == 0 {
+        return true;
+    }
     span.attrs
         .insert(spiral_core::run_ownership::EPOCH_ATTR.into(), json!(epoch));
+    // Nor was a run whose record is gone with a ledger set aside.
     let record = match ownership.record(item) {
+        Ok(None) | Err(_) => return true,
         Ok(record) => record,
-        Err(_) => return true,
     };
     if spiral_core::run_ownership::fence(record.as_ref(), &run.to_string(), epoch)
         == spiral_core::run_ownership::Fence::Current
@@ -5730,9 +5793,14 @@ pub fn serve(
     let mut watch = run_control::Watch::default();
     let mut read_failed: BTreeMap<ItemRef, (f64, u32)> = BTreeMap::new();
     run_control::restore_held(queue, store, config, now);
+    // Turns an earlier runner could not end are stopped before anything
+    // is dequeued (issue #4679).
+    run_control::recover_unstopped(store, now);
     // The reconcile's last look (issues #141, #174): bounded like the
     // empty-queue wait, so an idle loop never spins on the store.
     let mut last_reconcile = f64::NEG_INFINITY;
+    let ledger = OwnershipStore::new(store.home());
+    let mut ledger_down = false;
     let mut last_request_sweep = f64::NEG_INFINITY;
     // The loud park's dedupe (issue #210): (item, run, reason) pairs
     // the loop already named on stderr - a spinning park stays silent
@@ -5940,7 +6008,20 @@ pub fn serve(
         // The pop: the scheduler's line skips the plan's deferrals in
         // place (issue #242); without the configuration the pop is
         // exactly the shipped first-in-first-out one.
-        let popped = if holding {
+        // No job leaves the line while its run could not be claimed
+        // (issue #4679): it waits for the ledger, it is not spent.
+        if !queue.is_empty() {
+            let answer = run_recheck::retried(|| ledger.writable());
+            if let Err(e) = &answer {
+                if !ledger_down {
+                    eprintln!("spiral runner: the ownership ledger is unwritable, waiting: {e}");
+                }
+            }
+            ledger_down = answer.is_err();
+        }
+        let popped = if ledger_down {
+            None
+        } else if holding {
             queue.pop_continuation(&control.held)
         } else if scheduling_on {
             queue.pop_scheduled(&deferred)
@@ -5988,7 +6069,9 @@ pub fn serve(
                 }
             }
             if park_idle {
-                if scheduling_on && !queue.is_empty() && !holding {
+                if ledger_down {
+                    std::thread::sleep(CONTROL_POLL);
+                } else if scheduling_on && !queue.is_empty() && !holding {
                     // A fully deferred line (issue #242): a bounded
                     // park that pops nothing - a push or the next
                     // interval's re-plan wakes the line.
