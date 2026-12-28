@@ -331,6 +331,9 @@ struct Shell {
     _reply_tasks: HashMap<u64, Task<()>>,
     _tree_task: Option<Task<()>>,
     healthy: Option<bool>,
+    /// There is a trace store and it did not read. No store at all is a
+    /// fresh install, which is empty and not broken.
+    unreadable: bool,
     /// The thinking chip's words, and what they were worked out for.
     thought: Option<(Thought, SharedString)>,
     last_ingest: Option<String>,
@@ -466,6 +469,7 @@ impl Shell {
                             .as_deref()
                             .and_then(|ts| ingest_age_secs(ts, SystemTime::now()));
                         this.healthy = Some(feed_is_fresh(age));
+                        this.unreadable = false;
                         this.last_ingest = last;
                         this.state.items = views;
                         let known = projects::known(&this.state);
@@ -476,7 +480,10 @@ impl Shell {
                             this.follow_folders(cx);
                         }
                     }
-                    None => this.healthy = Some(false),
+                    None => {
+                        this.healthy = Some(false);
+                        this.unreadable = spiral_home().join("traces").exists();
+                    }
                 }
                 this.refresh(cx);
             })
@@ -962,6 +969,7 @@ impl Shell {
             _reply_tasks: HashMap::new(),
             _tree_task: None,
             healthy: None,
+            unreadable: false,
             thought: None,
             last_ingest: None,
             state: AppState::default(),
@@ -3174,8 +3182,8 @@ impl Shell {
         match (self.state.items.is_empty(), self.healthy) {
             (false, _) => Blank::Said("No work items match"),
             (true, None) => Blank::Reading("Reading the trace store…"),
-            (true, Some(true)) => Blank::Said("No work items yet"),
-            (true, Some(false)) => Blank::Said("The trace store cannot be read"),
+            (true, Some(_)) if self.unreadable => Blank::Said("The trace store cannot be read"),
+            (true, Some(_)) => Blank::Said("No work items yet"),
         }
     }
 
@@ -4495,6 +4503,13 @@ mod tests {
                 shell.healthy = Some(healthy);
                 assert!(!shell.blank().reading(), "healthy: {healthy}");
             }
+            // A fresh install has no store yet, which is not a broken one.
+            assert_eq!(shell.blank(), super::Blank::Said("No work items yet"));
+            shell.unreadable = true;
+            assert_eq!(
+                shell.blank(),
+                super::Blank::Said("The trace store cannot be read")
+            );
         });
     }
 
