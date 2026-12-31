@@ -141,6 +141,66 @@ fn post(port: u16, body: &str) -> (u16, Value) {
     request(port, "POST", "/api/user_state", &[], Some(body.as_bytes()))
 }
 
+/// Without a token no key protects the write, so a web page elsewhere is
+/// refused by what its browser says of it: a foreign `Origin`, or a
+/// domain name rebound to loopback.
+#[test]
+fn a_foreign_web_page_neither_writes_nor_reads() -> std::io::Result<()> {
+    let home = temp_home("foreign");
+    let port = start_server(&home);
+    let body = r#"{"namespace":"app","key":"k","value":1}"#;
+    let send = |head: &str, method: &str, path: &str, body: &str| -> std::io::Result<String> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        write!(
+            stream,
+            "{method} {path} HTTP/1.0\r\n{head}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer)?;
+        Ok(answer
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string())
+    };
+    let local = "Host: localhost:8321";
+    for head in [
+        "Host: localhost:8321\r\nOrigin: http://evil.example",
+        "Host: localhost:8321\r\nOrigin: http://localhost:3000",
+        "Host: localhost:8321\r\nOrigin: null",
+        "Host: evil.example:8321",
+        "Host: evil.example:8321\r\nOrigin: http://evil.example:8321",
+    ] {
+        assert_eq!(
+            send(head, "POST", "/api/user_state", body)?,
+            "403",
+            "{head}"
+        );
+        assert_eq!(send(head, "GET", "/api/stream", "")?, "403", "{head}");
+        assert_eq!(send(head, "GET", "/api/user_state", "")?, "403", "{head}");
+    }
+    let (_, map) = get(port, "/api/user_state");
+    assert_eq!(map["entries"], json!([]), "nothing was written: {map}");
+    let image = "Host: localhost:8321\r\nSec-Fetch-Site: cross-site";
+    assert_eq!(send(image, "GET", "/api/desktop/commands", "")?, "403");
+    assert_eq!(send(image, "GET", "/", "")?, "200");
+    // A head too long to be read whole is dropped, not half believed.
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    let long = "a".repeat(30_000);
+    let _ = write!(
+        stream,
+        "POST /api/user_state?{long} HTTP/1.0\r\nOrigin: http://evil.example\r\n\r\n"
+    );
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    assert!(answer.is_empty(), "{}", String::from_utf8_lossy(&answer));
+    let own = "Host: localhost:8321\r\nOrigin: http://localhost:8321";
+    assert_eq!(send(own, "POST", "/api/user_state", body)?, "200");
+    assert_eq!(send(local, "GET", "/api/user_state", "")?, "200");
+    Ok(())
+}
+
 // ------------------------------------------------------------- the map reads
 
 /// An identity with no document is the empty map: the first-run state,
