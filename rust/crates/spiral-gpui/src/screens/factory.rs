@@ -287,6 +287,8 @@ pub struct View {
     pub heard: Vec<(bool, SharedString)>,
     /// The criteria a run has proven.
     pub proven: BTreeSet<String>,
+    /// Commits of the file, and proposals that wait.
+    pub tally: (usize, Option<usize>),
     /// The templates to choose from, while the project has no line.
     pub start: Option<Start>,
     /// The YAML panel's width; the frame's without one.
@@ -639,11 +641,63 @@ fn modes(view: &View, on: &OnAction) -> impl IntoElement {
                 .truncate()
                 .child(view.origin.clone()),
         )
+        .children(view.start.is_none().then(|| tally(view, on)))
         .children(
             view.start
                 .is_none()
                 .then(|| factory_controls::chips(view, on)),
         )
+}
+
+/// The frame's "Blueprint v12" and "2 proposals": both lead to the overview,
+/// where the versions and the waiting proposals are. Neither shows at none.
+fn tally(view: &View, on: &OnAction) -> impl IntoElement {
+    let (versions, waiting) = view.tally;
+    let chip = |id: &'static str, words: String, tip: &'static str, waits: bool| {
+        let part = div()
+            .debug_selector(move || id.into())
+            .flex()
+            .items_center()
+            .h(px(19.0))
+            .px(px(8.0))
+            .border_1()
+            .when(waits, |part| part.border_dashed())
+            .border_color(rgb(BORDER_STRONG))
+            .rounded(px(9.5))
+            .text_color(rgb(TEXT))
+            .child(words);
+        div()
+            .id((id, 1usize))
+            .ml(px(8.0))
+            .flex_shrink_0()
+            .tooltip(move |_, cx| cx.new(|_| Tip(tip.into())).into())
+            .child(acts(id, on, act(Act::Overview), Feel::Fitted(9.5), part))
+    };
+    let proposals = match waiting.unwrap_or_default() {
+        _ if waiting.is_none() => "Proposals did not read".to_string(),
+        1 => "1 proposal".to_string(),
+        count => format!("{count} proposals"),
+    };
+    div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .children((versions > 0).then(|| {
+            chip(
+                "factory-version",
+                format!("Blueprint v{versions}"),
+                "The versions of this line, in the overview",
+                false,
+            )
+        }))
+        .children((waiting != Some(0)).then(|| {
+            chip(
+                "factory-proposals",
+                proposals,
+                "Proposals that wait for you, in the overview",
+                true,
+            )
+        }))
 }
 
 /// Smaller, the size now (click for 100%), larger.
@@ -1993,6 +2047,7 @@ done:
                 (false, "Not looked yet".into()),
             ],
             proven: ["tests-green".to_string()].into(),
+            tally: (0, Some(0)),
             ..View::default()
         };
         let (flow, file) = (ScrollHandle::new(), ScrollHandle::new());
@@ -2022,6 +2077,7 @@ impl Render for Preview {
             text: FRAME_FILE.into(),
             live: BTreeMap::from([("build".into(), "building".into())]),
             proven: line.criteria().into_iter().map(str::to_string).collect(),
+            tally: (12, Some(2)),
             ..View::default()
         };
         let (flow, file) = (ScrollHandle::new(), ScrollHandle::new());
