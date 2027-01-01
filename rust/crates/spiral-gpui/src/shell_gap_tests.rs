@@ -18,14 +18,17 @@ fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
 }
 
 /// Rest the pointer on a drawn part and read what comes up.
-fn tip(cx: &mut VisualTestContext, part: &'static str, words: &'static str) {
+pub(super) fn tip(cx: &mut VisualTestContext, part: &'static str, words: &'static str) {
     let at = cx.debug_bounds(part);
     assert!(at.is_some(), "{part} is not drawn");
     let at = at.map(|bounds| bounds.center()).unwrap_or_default();
-    cx.simulate_mouse_move(at, None, Modifiers::default());
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(1));
-    cx.run_until_parked();
+    // Off and back: a tooltip that is up does not give way.
+    for to in [gpui::point(gpui::px(1.0), gpui::px(1.0)), at] {
+        cx.simulate_mouse_move(to, None, Modifiers::default());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+    }
     let shown: &'static str = format!("tip: {words}").leak();
     assert!(cx.debug_bounds(shown).is_some(), "{shown}");
 }
@@ -192,6 +195,29 @@ fn the_mouse_buttons_go_back_and_forward(cx: &mut TestAppContext) {
         cx.run_until_parked();
         assert!(screen(cx) == wanted);
     }
+}
+
+/// W61: a click anywhere on New session keeps the project; Remove has its own
+/// room beside it.
+#[gpui::test]
+fn new_session_never_takes_the_project_off(cx: &mut TestAppContext) {
+    let (a, b) = projects("overlap");
+    let (shell, cx) = window(cx, None, &[&a, &b]);
+    let folders =
+        |cx: &mut VisualTestContext| shell.read_with(cx, |shell, _| shell.state.desk.folders.len());
+    let row = cx.debug_bounds("said: Start a blank session; the others stay");
+    let remove = cx.debug_bounds("project-remove-0");
+    let (Some(row), Some(remove)) = (row, remove) else {
+        panic!("the open project draws both presses");
+    };
+    assert!(row.right() <= remove.left(), "{row:?} {remove:?}");
+    let end = gpui::point(row.right() - gpui::px(2.0), row.center().y);
+    for at in [row.center(), end] {
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(folders(cx), 2);
+    }
+    let _ = std::fs::remove_dir_all(a.parent().unwrap_or(&a));
 }
 
 /// W10, W61 and M9: the sidebar's and the logo's buttons say what they do,
