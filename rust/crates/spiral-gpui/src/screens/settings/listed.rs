@@ -272,12 +272,15 @@ fn button(
 }
 
 fn said(words: impl Into<SharedString>, color: u32) -> gpui::Div {
+    let words: SharedString = words.into();
+    let read = words.clone();
     div()
+        .debug_selector(move || format!("listed: {read}"))
         .py(px(SPACE_S2))
         .text_size(px(LABEL_SIZE))
         .line_height(px(16.0))
         .text_color(rgb(color))
-        .child(words.into())
+        .child(words)
 }
 
 fn card(
@@ -442,7 +445,12 @@ pub(super) fn page(tab: SettingsTab, view: &View, cursor: &Cursor, on: &OnAction
         }))
         .children(view.error.clone().map(|why| said(why, ERROR)))
         .when(view.error.is_none() && rows.is_empty(), |page| {
-            page.child(said(empty, TEXT_MUTED).debug_selector(|| "listed-none".into()))
+            // Wrapped, so the words keep their own selector.
+            page.child(
+                div()
+                    .debug_selector(|| "listed-none".into())
+                    .child(said(empty, TEXT_MUTED)),
+            )
         })
         .child(
             div().flex().flex_col().children(

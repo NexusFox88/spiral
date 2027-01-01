@@ -1168,6 +1168,8 @@ impl SettingsWindow {
                     if line.edit.run(command, &mut line.text, cx) {
                         cx.notify();
                     }
+                } else {
+                    self.say("Nothing to edit", "Click into a field first.", cx);
                 }
             }
             Command::ClearField => {
@@ -2070,6 +2072,44 @@ mod tests {
             assert!(view.listed.no_project);
         });
         cx.run_until_parked();
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// Matrix MI36 to MI41: an Edit line with no field says so here too.
+    #[gpui::test]
+    fn an_edit_line_with_no_field_is_said_in_settings(cx: &mut TestAppContext) {
+        let (view, _, cx) = window(cx);
+        view.update_in(cx, |view, window, cx| view.run(Command::Undo, window, cx));
+        view.read_with(cx, |view, _| {
+            let title = view.toast.as_ref().map(|toast| toast.0.to_string());
+            assert_eq!(title.as_deref(), Some("Nothing to edit"));
+        });
+    }
+
+    /// Matrix MI4, MI5, MI32 and MI33: the pages those lines open say when
+    /// they have nothing, and when the file does not read.
+    #[gpui::test]
+    fn the_rules_and_servers_pages_say_what_they_lack(cx: &mut TestAppContext) {
+        let (view, _, cx) = window(cx);
+        let home = view.read_with(cx, |view, _| view.outside.connector.home().to_path_buf());
+        assert!(std::fs::create_dir_all(&home).is_ok());
+        let show = |cx: &mut VisualTestContext, tab| {
+            view.update(cx, |view, cx| view.show(tab, cx));
+            cx.run_until_parked();
+        };
+        show(cx, SettingsTab::Knowledge);
+        assert!(cx
+            .debug_bounds("listed: Open a project first: its rules live in its folder.")
+            .is_some());
+        show(cx, SettingsTab::McpServers);
+        assert!(cx.debug_bounds("listed: No server is named yet.").is_some());
+        assert!(std::fs::write(home.join("mcp.toml"), "not toml [").is_ok());
+        show(cx, SettingsTab::Knowledge);
+        show(cx, SettingsTab::McpServers);
+        let why = view.read_with(cx, |view, _| view.listed.error.clone());
+        let why: &'static str = format!("listed: {}", why.unwrap_or_default()).leak();
+        assert!(cx.debug_bounds(why).is_some(), "{why}");
+        assert!(cx.debug_bounds("listed: No server is named yet.").is_none());
         let _ = std::fs::remove_dir_all(home);
     }
 
