@@ -1723,6 +1723,10 @@ impl Shell {
             ShellAction::PickRow(at) => self.pick_row(at, window, cx),
             ShellAction::Find(act) => self.act_on_find(act, cx),
             ShellAction::JumpToBottom(card) => self.jump_to_bottom(card, cx),
+            ShellAction::PickBlock(at) => {
+                self.blocks.pick(at);
+                self.refresh_blocks(cx);
+            }
             // The Settings window's own.
             ShellAction::Look(_) => {}
             ShellAction::TogglePanel(panel) => self.toggle_overlay(panel),
@@ -2968,6 +2972,7 @@ impl Shell {
                 .map(|one| (one.works, one.words.clone().into()))
                 .collect(),
             proven: line.shown.proven.clone(),
+            unread: line.shown.unread,
             tally: line.tally,
         };
         Some((view, line.flow.clone(), line.file.clone()))
