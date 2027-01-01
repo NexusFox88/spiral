@@ -395,14 +395,10 @@ pub fn validate_proposal(
             proposal.title
         ));
     }
-    for path in &proposal.paths {
-        for frozen in &factory.frozen.paths {
-            if glob_match(frozen, path) {
-                return Err(format!(
-                    "path {path} is under the frozen path {frozen} (ADR-0001 D11)"
-                ));
-            }
-        }
+    if let Some((path, frozen)) = frozen_match(proposal, factory) {
+        return Err(format!(
+            "path {path} is under the frozen path {frozen} (ADR-0001 D11)"
+        ));
     }
     Ok(())
 }
@@ -413,13 +409,62 @@ pub fn frozen_path<'a>(
     proposal: &'a Proposal,
     factory: &crate::factory::Factory,
 ) -> Option<&'a str> {
-    let mut paths = proposal.paths.iter();
-    paths
-        .find(|path| {
-            let mut frozen = factory.frozen.paths.iter();
-            frozen.any(|frozen| glob_match(frozen, path))
-        })
-        .map(String::as_str)
+    frozen_match(proposal, factory).map(|(path, _)| path)
+}
+
+/// A frozen path of `proposal` and the rule it is under. The paths are a
+/// model's words, so the match errs toward refusing: case, spaces,
+/// backticks, backslashes and a line number do not count, nor does what
+/// stands before the frozen part. A wildcard, and a folder that holds a
+/// frozen file, are refused too.
+fn frozen_match<'a, 'f>(
+    proposal: &'a Proposal,
+    factory: &'f crate::factory::Factory,
+) -> Option<(&'a str, &'f str)> {
+    proposal.paths.iter().find_map(|path| {
+        let named = named(path);
+        let wild = named.iter().any(|part| part.contains(['*', '?', '{', '[']));
+        let frozen = factory.frozen.paths.iter().find(|frozen| {
+            let rule = frozen.to_lowercase();
+            wild || (0..named.len()).any(|from| {
+                let tail = named[from..].join("/");
+                glob_match(&rule, &tail) || rule.starts_with(&format!("{tail}/"))
+            })
+        })?;
+        Some((path.as_str(), frozen.as_str()))
+    })
+}
+
+/// The segments of the file a proposal's words name, in lower case.
+fn named(path: &str) -> Vec<String> {
+    let plain = path.replace(['`', '"', '\''], "").replace('\\', "/");
+    let plain = plain.to_lowercase();
+    let mut plain = plain.trim();
+    // What follows the file is not part of its name: `file (edit)`,
+    // `file#L12`, `file:12`, `file:12-20`.
+    for mark in [" (", "#l"] {
+        if let Some((file, _)) = plain.split_once(mark) {
+            plain = file;
+        }
+    }
+    while let Some((file, line)) = plain.rsplit_once(':') {
+        let numbers = |c: char| c.is_ascii_digit() || c == '-';
+        if line.is_empty() || !line.chars().all(numbers) {
+            break;
+        }
+        plain = file;
+    }
+    let mut named: Vec<String> = Vec::new();
+    for part in plain.split('/') {
+        match part.trim() {
+            "" | "." => {}
+            ".." => {
+                named.pop();
+            }
+            part => named.push(part.to_string()),
+        }
+    }
+    named
 }
 
 /// The fact that a proposal was stopped at the boundary (matrix W84): a
