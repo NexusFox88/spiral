@@ -21,6 +21,7 @@ pub mod credproxy;
 pub mod deferred_install;
 pub mod deliveries;
 pub mod executor;
+pub mod filled_values;
 pub mod format_check;
 pub mod github;
 pub mod harness;
@@ -48,6 +49,7 @@ pub mod run_recheck;
 /// spans, and full process-tree cancellation on signal with verified
 /// teardown before the execution slot is released.
 pub mod run_resource_manager;
+pub mod run_secrets;
 pub mod runner;
 pub mod sandbox;
 pub mod sandbox_http;
@@ -62,3 +64,4 @@ pub mod tracker;
 /// Windows cmd.exe-safe setup hook script generation (issue #1679).
 pub mod windows_setup;
 pub mod workspace;
+pub mod worktree_guard;

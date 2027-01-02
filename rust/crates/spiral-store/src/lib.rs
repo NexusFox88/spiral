@@ -21,6 +21,7 @@ pub mod credit_ledger;
 pub mod device_pairing;
 pub mod factory_files;
 pub mod factory_specs;
+pub mod filled_values;
 pub mod health;
 pub mod hooks;
 pub mod ingest;
@@ -66,10 +67,12 @@ pub mod runtime_record;
 /// `(session id, factory version)`, per-session generation counters,
 /// narrow invalidation, a settled-session reaper, and per-session
 /// hit/miss counters for the JSON metrics surface.
+pub mod secrets;
 pub mod session_cache;
 pub mod settings_file;
 pub mod setup_store;
 pub mod shortcuts;
+pub mod snapshot_rewrite;
 pub mod stage_actions;
 pub mod stage_history;
 pub mod stage_index;
