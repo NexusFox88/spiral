@@ -144,11 +144,11 @@ impl<S> Connection<S> {
     }
 }
 
-/// Whether the lines are an SSE frame: an error page served as a success
-/// confirms nothing.
+/// Confirm a replacement on an event, data or a heartbeat. An id alone
+/// can precede a disconnect without the relay delivering anything.
 fn is_frame(lines: &[String]) -> bool {
     lines.iter().any(|line| {
-        [":", "event:", "data:", "id:"]
+        [":", "event:", "data:"]
             .iter()
             .any(|field| line.starts_with(field))
     })
